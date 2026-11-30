@@ -11,7 +11,7 @@ pip install -r requirements.txt
 python tagfixer.py [--input input] [--output output] [--state state.json]
 ```
 
-Paths are relative to the current directory.
+Paths are relative to the current directory. `input/` holds one subfolder per album; `output/` is created if missing. Neither is part of this repository.
 
 ## Questions per album
 
