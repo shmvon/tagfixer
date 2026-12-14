@@ -1,8 +1,8 @@
 """Read-only MusicBrainz album lookup (standard library only).
 
 Port of the lookup used in the Starmania app: search the release group by album and
-artist, pick the best word-overlap match, then read the curated genre list. Used for
-display only; nothing here changes tags.
+artist, pick the best word-overlap match, then read the curated genre list. Read only:
+the caller uses the year and genre as suggestions; nothing here changes tags.
 
 MusicBrainz asks for at most one request per second and an identifying User-Agent.
 """
@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 API = "https://musicbrainz.org/ws/2/"
 USER_AGENT = "TagFixer/1.0 (personal tag tidy tool)"
-TIMEOUT = 2.0  # seconds; no answer in time means the lookup is skipped
+TIMEOUT = 4.0  # seconds; no answer in time means the lookup is skipped
 MIN_INTERVAL = 1.1  # seconds between requests
 
 _last_request = 0.0

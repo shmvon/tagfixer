@@ -9,13 +9,18 @@ defaults for the next.
 Paths are relative to the current directory unless given on the command line:
     python tagfixer.py [--input input] [--output output] [--state state.json]
 
-Optionally shows read-only MusicBrainz info per album (never used to set tags).
+Optionally looks up the album on MusicBrainz. Its year and genre are offered as
+suggestions; a tag only changes when you confirm it.
+
+All output is indented by two tabs.
 """
 
 import argparse
+import itertools
 import json
 import re
 import shutil
+import string
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,12 +32,43 @@ from mutagen.easyid3 import EasyID3
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3
 from mutagen.id3 import ID3NoHeaderError
-from mutagen.id3 import TPOS, TRCK
+from mutagen.id3 import COMM, TPOS, TRCK
 from mutagen.mp4 import MP4
 from mutagen.mp4 import MP4Tags
 
 AUDIO_EXTS = {".m4a", ".mp4", ".m4b", ".mp3", ".flac"}
 _TRACK_RE = re.compile(r"^(\d{1,3})\s*[-._]\s*(.*)$")
+INDENT = "\t\t"  # put in front of every output line
+ALBUM_GAP = "\n" * 5  # extra blank lines before each new album
+
+
+class IndentedStdout:
+    """Wraps stdout and writes INDENT at the start of every non-empty line.
+
+    A carriage return also counts as a line start, so '\\r' overwrites stay indented.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.at_line_start = True
+
+    def write(self, text):
+        for part in re.split(r"([\r\n])", text):
+            if part in ("\r", "\n"):
+                self._stream.write(part)
+                self.at_line_start = True
+            elif part:
+                if self.at_line_start:
+                    self._stream.write(INDENT)
+                    self.at_line_start = False
+                self._stream.write(part)
+        return len(text)
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):  # fileno, isatty, encoding, … from the real stream
+        return getattr(self._stream, name)
 
 
 def _snip(v, n=34):
@@ -77,7 +113,8 @@ def _uniform(vals):
 def render_table(headers, rows, max_widths=None, right=None):
     ncols = len(headers)
     sep = "  "
-    avail = shutil.get_terminal_size((120, 24)).columns
+    # room left after the INDENT and the two-space table margin
+    avail = shutil.get_terminal_size((120, 24)).columns - len(INDENT.expandtabs()) - 2
     right = {headers.index(h) for h in (right or ())}
     maxw = max_widths or {}
     maxw = {i: maxw[headers[i]] for i in range(ncols) if headers[i] in maxw}
@@ -118,6 +155,7 @@ class Info:
     album: str | None = None
     album_artist: str | None = None
     year: str | None = None
+    genre: str | None = None
     disc_num: int | None = None
     disc_total: int | None = None
     comments: list = field(default_factory=list)
@@ -152,6 +190,7 @@ def read_mp4(path):
     inf.album = _first(tags.get("\xa9alb"))
     inf.album_artist = _first(tags.get("aART"))
     inf.year = _first(tags.get("\xa9day"))
+    inf.genre = _first(tags.get("\xa9gen"))  # mutagen also maps the numeric 'gnre' here
     n, t = _mp4_pair(tags.get("trkn"))
     if n and n > 0:
         inf.track_num = n
@@ -200,6 +239,7 @@ def read_id3(path):
     inf.album = _first(easy.get("album"))
     inf.album_artist = _first(easy.get("albumartist"))
     inf.year = _first(easy.get("date"))
+    inf.genre = _first(easy.get("genre"))
     raw = ID3(path)
     tr_num, tr_tot = _id3_num_pair(raw.get("TRCK"))
     if tr_num is not None:
@@ -231,6 +271,7 @@ def read_flac(path):
     inf.album = g("album")
     inf.album_artist = g("albumartist")
     inf.year = g("date")
+    inf.genre = g("genre")
     tr = g("tracknumber")
     if tr:
         num, tot = _split_slash(tr)
@@ -280,6 +321,8 @@ class Changes:
         self.year = None
         self.disc_num = None
         self.disc_total = None
+        self.genre = None
+        self.comment = None  # new comment text that replaces all comments
         self.remove_comments = False
 
     @property
@@ -294,6 +337,8 @@ class Changes:
             self.year,
             self.disc_num,
             self.disc_total,
+            self.genre,
+            self.comment,
         )
         return all(v is None for v in vals) and not self.remove_comments
 
@@ -323,8 +368,13 @@ def write_mp4(path, ch):
         num = ch.disc_num if ch.disc_num is not None else (n or 0)
         tot = ch.disc_total if ch.disc_total is not None else (t or 0)
         tags["disk"] = [(num, tot)]
+    if ch.genre is not None:
+        tags.pop("gnre", None)
+        tags["\xa9gen"] = [ch.genre]
     if ch.remove_comments:
         tags.pop("\xa9cmt", None)
+    if ch.comment is not None:
+        tags["\xa9cmt"] = [ch.comment]
     mp.save()
 
 
@@ -343,6 +393,8 @@ def write_id3(path, ch):
         easy["albumartist"] = [ch.album_artist]
     if ch.year is not None:
         easy["date"] = [ch.year]
+    if ch.genre is not None:
+        easy["genre"] = [ch.genre]
     easy.save(path)
     raw = ID3(path)
     trck_old = _id3_num_pair(raw.get("TRCK"))
@@ -361,15 +413,12 @@ def write_id3(path, ch):
             raw.setall("TPOS", [TPOS(encoding=3, text=f"{num if num else 0}/{tot}")])
         else:
             raw.setall("TPOS", [TPOS(encoding=3, text=str(num if num else 0))])
-    if ch.remove_comments:
-        changed = False
+    if ch.remove_comments or ch.comment is not None:
         for key in list(raw.keys()):
             if key.startswith("COMM"):
                 del raw[key]
-                changed = True
-        if changed:
-            raw.save()
-            return
+    if ch.comment is not None:
+        raw.add(COMM(encoding=3, lang="eng", desc="", text=[ch.comment]))
     raw.save()
 
 
@@ -393,8 +442,12 @@ def write_flac(path, ch):
         fl["discnumber"] = [str(ch.disc_num)]
     if ch.disc_total is not None:
         fl["disctotal"] = [str(ch.disc_total)]
+    if ch.genre is not None:
+        fl["genre"] = [ch.genre]
     if ch.remove_comments:
         fl.pop("comment", None)
+    if ch.comment is not None:
+        fl["comment"] = [ch.comment]
     fl.save()
 
 
@@ -434,8 +487,12 @@ def build_changes(info, parsed, opts, album_count):
         if not (info.disc_num == n and info.disc_total == t):
             ch.disc_num = n
             ch.disc_total = t
-    if opts.remove_comments and info.comments:
+    if opts.genre is not None and info.genre != opts.genre:
+        ch.genre = opts.genre
+    if opts.comment == "" and info.comments:
         ch.remove_comments = True
+    elif opts.comment and info.comments != [opts.comment]:
+        ch.comment = opts.comment
     return ch
 
 
@@ -459,7 +516,11 @@ def verify(entries_written):
             good = False
         if ch.disc_num is not None and inf.disc_num != ch.disc_num:
             good = False
-        if ch.remove_comments and inf.comments:
+        if ch.genre is not None and inf.genre != ch.genre:
+            good = False
+        if ch.remove_comments and ch.comment is None and inf.comments:
+            good = False
+        if ch.comment is not None and inf.comments != [ch.comment]:
             good = False
         if good:
             ok += 1
@@ -487,11 +548,7 @@ def ask(prompt, default, edit=False):
         tag += "/edit"
     hint = "y/n/edit" if edit else "y/n"
     while True:
-        try:
-            raw = input(f"{prompt} ({tag}): ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            sys.exit(0)
+        raw = _input(f"{prompt} ({tag}): ").lower()
         if raw == "":
             ans = bool(default)
         elif raw in ("y", "yes"):
@@ -513,11 +570,7 @@ EDIT = "edit"
 
 def ask_value(prompt, default=None, cast=str):
     while True:
-        try:
-            raw = input(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            sys.exit(0)
+        raw = _input(prompt)
         if raw.lower() in ("n", "no", "skip"):
             print("  → skipped")
             return None
@@ -535,11 +588,17 @@ def ask_value(prompt, default=None, cast=str):
 
 
 def _input(prompt):
+    """All questions go through here: the prompt is printed (so it gets the INDENT),
+    then the answer is read. Ctrl-C or end of input quits."""
+    print(prompt, end="", flush=True)
     try:
-        return input(prompt).strip()
+        raw = input()
     except (EOFError, KeyboardInterrupt):
         print()
         sys.exit(0)
+    if isinstance(sys.stdout, IndentedStdout):
+        sys.stdout.at_line_start = True  # Enter moved the cursor to a new line
+    return raw.strip()
 
 
 def ask_year_required(label):
@@ -555,15 +614,15 @@ def ask_year_required(label):
         print("  Please enter a 4-digit year, or 'n' for no year.")
 
 
-def ask_set_year(derived, source, default):
+def ask_set_year(derived, source, default, step=""):
     """Y/n/year prompt. A 4-digit answer is the year itself (implicit edit).
 
     Returns the year to set, or None for no year. Y uses the derived year.
     """
     if derived:
-        label = f"Set album year to {derived} (from {source})?"
+        label = f"{step}Set album year to {derived} (from {source})?"
     else:
-        label = "Set album year? (no year found in names or tags)"
+        label = f"{step}Set album year? (no year found on MusicBrainz, in names or in tags)"
     tag = "Y/n/year" if default else "y/N/year"
     while True:
         raw = _input(f"{label} ({tag}): ").lower()
@@ -586,6 +645,56 @@ def ask_set_year(derived, source, default):
             print(f"  → {derived}")
             return derived
         return ask_year_required("  Album year")
+
+
+def _yes_no(raw, default):
+    """True/False for an empty, y or n answer; None for anything else."""
+    if raw == "":
+        return bool(default)
+    if raw.lower() in ("y", "yes"):
+        return True
+    if raw.lower() in ("n", "no"):
+        return False
+    return None
+
+
+def ask_set_genre(suggested, source, default, step=""):
+    """Y/n/genre prompt. Any other answer is the genre itself (implicit edit).
+
+    Returns the genre to set, or None to leave the genre as it is.
+    """
+    if suggested:
+        label = f'{step}Set genre to "{suggested}" (from {source})?'
+    else:
+        label = f"{step}Set genre? (no genre found on MusicBrainz or in tags)"
+    tag = "Y/n/genre" if default else "y/N/genre"
+    raw = _input(f"{label} ({tag}): ")
+    yes = _yes_no(raw, default)
+    if yes is None:
+        print(f'  → "{raw}"')
+        return raw
+    if not yes:
+        print("  → genre unchanged")
+        return None
+    if suggested:
+        print(f'  → "{suggested}"')
+        return suggested
+    return ask_value("  Genre: ", None)
+
+
+def ask_comments(default, step=""):
+    """Y/n/comment prompt. Any other answer is the new comment (implicit edit).
+
+    Returns "" to remove all comments, the new comment to replace them, or None to keep them.
+    """
+    tag = "Y/n/comment" if default else "y/N/comment"
+    raw = _input(f"{step}Remove comments? Or type a comment to replace them ({tag}): ")
+    yes = _yes_no(raw, default)
+    if yes is None:
+        print(f'  → comment "{raw}"')
+        return raw
+    print("  → remove" if yes else "  → keep")
+    return "" if yes else None
 
 
 _YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
@@ -653,17 +762,19 @@ def guess_artist_album(folder_name, entries):
 
 
 def show_online(folder_name, entries):
-    """Print the main MusicBrainz facts for the album. Never changes any value."""
+    """Print the main MusicBrainz facts for the album and return them (None if none).
+
+    Never changes any value; the year and genre are only offered as suggestions."""
     artist, album = guess_artist_album(folder_name, entries)
     print("  MusicBrainz: looking up…", end="", flush=True)
     try:
         facts = musicbrainz.lookup_album(artist, album)
     except musicbrainz.MusicBrainzUnavailable:
         print("\r" + "  MusicBrainz: no connection, skipped".ljust(40))
-        return
+        return None
     if facts is None:
         print("\r" + f'  MusicBrainz: no match for "{album}"'.ljust(40))
-        return
+        return None
     bits = [f'"{facts.title}"', facts.artist]
     if facts.year:
         bits.append(f"first release {facts.year}")
@@ -671,6 +782,42 @@ def show_online(folder_name, entries):
         bits.append("genres: " + ", ".join(facts.genres[:3]))
     print("\r" + ("  MusicBrainz: " + " · ".join(bits)).ljust(40))
     print(f"               {facts.url}")
+    return facts
+
+
+def missing_tracks(entries):
+    """(highest track number, missing numbers) when there are fewer files than the
+    highest track number, else None. Uses the file name number, then the tag."""
+    nums = {e.parsed[0] or e.info.track_num for e in entries} - {None}
+    if not nums or len(entries) >= max(nums):
+        return None
+    highest = max(nums)
+    return highest, sorted(set(range(1, highest + 1)) - nums)
+
+
+def suggest_year(folder_name, entries, facts):
+    """(year, source): MusicBrainz first, then folder name, file names, existing tags.
+    When MusicBrainz and the local year differ, the source names both."""
+    local, local_source = derive_year(folder_name, entries)
+    if facts and facts.year:
+        mb = str(facts.year)
+        if local and local != mb:
+            return mb, f"MusicBrainz; {local_source}: {local}"
+        return mb, "MusicBrainz"
+    return local, local_source
+
+
+def suggest_genre(entries, facts):
+    """(genre, source): MusicBrainz top genre first, then the most common genre tag."""
+    tag_genre = _common([e.info.genre for e in entries if e.info.genre])
+    if facts and facts.genres:
+        mb = string.capwords(facts.genres[0])  # MusicBrainz genres are lower case
+        if tag_genre and tag_genre != mb:
+            return mb, f'MusicBrainz; tags: "{tag_genre}"'
+        return mb, "MusicBrainz"
+    if tag_genre:
+        return tag_genre, "existing tags"
+    return None, None
 
 
 def sort_key(e):
@@ -712,10 +859,16 @@ def build_tag_rows(entries, theaders, change_of=None, show_album=False, show_yea
         d_num = (ch.disc_num if ch else None) or inf.disc_num
         d_tot = (ch.disc_total if ch else None) or inf.disc_total
         cell["Disc"] = _fmt_trk(d_num, d_tot)
-        comments = [] if (ch and ch.remove_comments) else inf.comments
+        if ch and ch.comment is not None:
+            comments = [ch.comment]
+        elif ch and ch.remove_comments:
+            comments = []
+        else:
+            comments = inf.comments
         cell["Comment"] = comments[0] if comments else "—"
         if inf.error and not comments:
             cell["Comment"] = f"! {inf.error}"
+        cell["File"] = e.path.name  # file name with extension
         rows.append([cell[h] for h in theaders])
     return rows
 
@@ -723,7 +876,7 @@ def build_tag_rows(entries, theaders, change_of=None, show_album=False, show_yea
 def process_album(album, out_dir, prefs, index, total_albums, online=False):
     files = [p for p in album.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
     if not files:
-        print(f"\n[{index}/{total_albums}] {album.name}: no supported audio files, skipped.")
+        print(f"{ALBUM_GAP}\n[{index}/{total_albums}] {album.name}: no supported audio files, skipped.")
         return
     entries = []
     for p in files:
@@ -746,11 +899,16 @@ def process_album(album, out_dir, prefs, index, total_albums, online=False):
         theaders.append("Album")
     if show_year:
         theaders.append("Year")
-    theaders += ["Trk", "Disc", "Comment"]
+    theaders += ["Trk", "Disc", "Comment", "File"]
 
-    print()
+    print(ALBUM_GAP)
     print("=" * 72)
     print(f"[{index}/{total_albums}] ALBUM: {album.name}  ({count} audio files)")
+    gap = missing_tracks(entries)
+    if gap:
+        highest, missing = gap
+        print(f"  ! INCOMPLETE: {count} files, highest track number {highest}; "
+              f"missing: {', '.join(map(str, missing)) or 'none (duplicate numbers)'}")
     bits = []
     if uniform_album:
         bits.append(f'album: "{uniform_album}"')
@@ -758,32 +916,38 @@ def process_album(album, out_dir, prefs, index, total_albums, online=False):
         bits.append(f"year: {uniform_year}")
     if uniform_album_artist:
         bits.append(f'album artist: "{uniform_album_artist}"')
+    tag_genres = sorted({e.info.genre for e in entries if e.info.genre})
+    if tag_genres:
+        bits.append("genre: " + ", ".join(f'"{g}"' for g in tag_genres))
     if bits:
         print("  " + "  ".join(bits))
     print("=" * 72)
-    if online:
-        show_online(album.name, entries)
+    facts = show_online(album.name, entries) if online else None
 
-    print("\nCurrent tags (— = missing):")
+    print("\n\n\nCurrent tags (— = missing):")
     rows = build_tag_rows(entries, theaders, show_album=show_album, show_year=show_year, show_album_artist=show_album_artist)
-    maxw = {"#": 3, "Title": 40, "Artist": 24, "AlbumArtist": 24, "Album": 16, "Year": 6, "Trk": 7, "Disc": 5, "Comment": 44}
+    maxw = {"#": 3, "Title": 40, "Artist": 24, "AlbumArtist": 24, "Album": 16, "Year": 6, "Trk": 7, "Disc": 5, "Comment": 44, "File": 48}
     for line in render_table(theaders, rows, max_widths=maxw, right={"#", "Trk", "Disc"}):
         print(f"  {line}")
     for e in entries:
         if e.info.error:
             print(f"  ! {e.path.name}: {e.info.error}")
 
-    year_default, year_source = derive_year(album.name, entries)
+    year_default, year_source = suggest_year(album.name, entries, facts)
+    genre_default, genre_source = suggest_genre(entries, facts)
     fname_artists = [e.parsed[2] for e in entries if e.parsed[2]]
     aa_src = fname_artists or [e.info.artist for e in entries if e.info.artist]
 
     while True:
-        opts = ask_options(album, entries, count, prefs, year_default, year_source, aa_src)
+        step = itertools.count(1)  # input steps are numbered per album (again on restart)
+        opts = ask_options(album, entries, count, prefs, year_default, year_source, aa_src,
+                           genre_default, genre_source, step)
         remember_prefs(prefs, opts)
         plan = [(e, build_changes(e.info, e.parsed, opts, count)) for e in entries]
         plan = [(e, ch) for e, ch in plan if not ch.empty]
         show_plan(entries, plan, opts, count, theaders, maxw, show_album, show_year, show_album_artist)
-        decision = ask_apply("\nApply these changes and move this album to output/")
+        print()
+        decision = ask_apply(f"{next(step)}. Apply these changes and move this album to output/")
         if decision != "restart":
             break
         print("\nRestarting this folder. Your previous answers are the defaults.\n")
@@ -806,10 +970,16 @@ def process_album(album, out_dir, prefs, index, total_albums, online=False):
     print(f"  Moved album to: {dst}")
 
 
-def ask_options(album, entries, count, prefs, year_default, year_source, aa_src):
-    """Ask how to treat this album's metadata. Previous answers are the defaults."""
-    fill = ask("Fill missing track number / title / artist from filename?", prefs.get("fill", False))
-    ans = ask(f"Set total track count to {count}?", prefs.get("set_total", True), edit=True)
+def ask_options(album, entries, count, prefs, year_default, year_source, aa_src,
+                genre_default, genre_source, step):
+    """Ask how to treat this album's metadata. Previous answers are the defaults.
+
+    step yields the number shown in front of each question."""
+    def n():
+        return f"{next(step)}. "
+
+    fill = ask(f"{n()}Fill missing track number / title / artist from filename?", prefs.get("fill", False))
+    ans = ask(f"{n()}Set total track count to {count}?", prefs.get("set_total", True), edit=True)
     if ans == EDIT:
         track_total = ask_value("  Total track count", None, cast=int)
         set_total = track_total is not None
@@ -819,18 +989,18 @@ def ask_options(album, entries, count, prefs, year_default, year_source, aa_src)
     opts = SimpleNamespace(
         fill=fill, set_total=set_total, track_total=track_total,
         year=None, album_artist=None, set_disc=None,
-        disc_num=None, disc_total=None, remove_comments=None,
+        disc_num=None, disc_total=None, genre=None, comment=None,
     )
 
-    opts.year = ask_set_year(year_default, year_source, prefs.get("set_year", False))
+    opts.year = ask_set_year(year_default, year_source, prefs.get("set_year", False), n())
     aa_sugg = _common(aa_src) if aa_src else prefs.get("album_artist")
     if any(not e.info.album_artist for e in entries):
-        ans = ask("Set album artist?", bool(aa_sugg), edit=True)
+        ans = ask(f"{n()}Set album artist?", bool(aa_sugg), edit=True)
         if ans == EDIT:
             opts.album_artist = ask_value(f'  Album artist (suggested: "{aa_sugg}")', aa_sugg)
         elif ans:
             opts.album_artist = aa_sugg or ask_value("  Album artist", None)
-    ans = ask("Set disc number to 1/1?", prefs.get("set_disc", True), edit=True)
+    ans = ask(f"{n()}Set disc number to 1/1?", prefs.get("set_disc", True), edit=True)
     if ans == EDIT:
         d = ask_value("  Disc (N or N/T)", "1/1", _cast_disc)
         if d is not None:
@@ -840,19 +1010,23 @@ def ask_options(album, entries, count, prefs, year_default, year_source, aa_src)
             opts.set_disc = False
     else:
         opts.set_disc = ans
-    opts.remove_comments = ask("Remove comments?", prefs.get("remove_comments", False))
+    genre_yes = prefs.get("set_genre", True) if genre_default else False
+    opts.genre = ask_set_genre(genre_default, genre_source, genre_yes, n())
+    opts.comment = ask_comments(prefs.get("remove_comments", False), n())
     return opts
 
 
 def remember_prefs(prefs, opts):
     """Answers become the defaults for the next folder (or the next restart).
 
-    The year is not stored: Y/N is remembered, the year itself is derived again per folder.
+    The year, genre and comment text are not stored: Y/N is remembered, the values are
+    suggested again per folder.
     """
     prefs["fill"] = opts.fill
     prefs["set_total"] = opts.set_total
     prefs["set_disc"] = opts.set_disc
-    prefs["remove_comments"] = opts.remove_comments
+    prefs["remove_comments"] = opts.comment is not None  # removed or replaced
+    prefs["set_genre"] = opts.genre is not None
     if opts.album_artist:
         prefs["album_artist"] = opts.album_artist
     prefs["set_year"] = opts.year is not None
@@ -872,7 +1046,11 @@ def show_plan(entries, plan, opts, count, theaders, maxw, show_album, show_year,
         n = opts.disc_num if opts.disc_num is not None else 1
         t = opts.disc_total if opts.disc_total is not None else 1
         alines.append(f"disc → {n}/{t}")
-    if any(ch.remove_comments for e, ch in plan):
+    if any(ch.genre is not None for e, ch in plan):
+        alines.append(f'genre → "{opts.genre}"')
+    if any(ch.comment is not None for e, ch in plan):
+        alines.append(f'comments → "{opts.comment}"')
+    elif any(ch.remove_comments for e, ch in plan):
         alines.append("comments removed")
     if alines:
         print("Album-level changes:")
@@ -914,6 +1092,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    sys.stdout = IndentedStdout(sys.stdout)
     in_dir, out_dir = args.input, args.output
     if not in_dir.is_dir():
         print(f"input folder not found: {in_dir}")
@@ -924,7 +1103,7 @@ def main(argv=None):
         return
     out_dir.mkdir(parents=True, exist_ok=True)
     prefs = load_state(args.state)
-    online = ask("Retrieve online info from MusicBrainz? (shown in the overview only, never applied)", True)
+    online = ask("Retrieve online info from MusicBrainz? (year and genre are offered as suggestions)", True)
     total = len(albums)
     for i, album in enumerate(albums, 1):
         process_album(album, out_dir, prefs, i, total, online)
